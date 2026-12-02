@@ -1130,7 +1130,8 @@ def referto_buchi(voci: List[Voce], ris: Risultato, quota: Any, max_giorni: int,
             if a:
                 conta[a["stato"]] = conta.get(a["stato"], 0) + 1
         stampa(f"  {nome:<12} " + ", ".join(f"{st} {n}" for st, n in sorted(conta.items()))
-               + "   (flag_false = coverage False: NON chiamato; vuoto_api = l'API non ha dati: dichiarato)")
+               + "   (flag_false = coverage False: NON chiamato; vuoto_api = l'API non ha dati: dichiarato; "
+                 "fonte_incoerente = classifica della fonte non salvabile: dichiarato)")
     stampa(f"Chiamate fatte stanotte: {ris.chiamate}. Lega-stagioni lavorate: {len(ris.fatte)}, "
            f"rimaste in coda: {len(ris.rimaste)}. Quota: {quota.stato.riga() if quota.stato else '?'}")
     degradate_persistenti: List[str] = []

@@ -17,6 +17,11 @@ Quando un aggregato e' un BUCO (da chiamare) - regola misurabile e leggera:
                   stagione e' viva, T piu' vecchio di 7 giorni (settimanale);
                   stagione passata -> una volta dopo l'ultima partita (finale)
   0 righe ma ultimo tentativo 'vuoto' e nulla da aggiornare -> 'vuoto_api' (dichiarato)
+  ultimo tentativo 'incoerente' -> 'fonte_incoerente' (dichiarato, 02/12/2026; le eventuali
+    righe vecchie restano nel DB ma NON sono aggiornate):
+    la fonte manda una classifica che non si puo' salvare senza attribuire a una squadra
+    i dati di un'altra (standings_backfill.ClassificaIncoerente). NON e' un buco da
+    chiamare ogni notte: si riprova dopo una giornata nuova o dopo 30 giorni.
   altrimenti 'ok'.
 
 Costo API per lega-stagione (chiamate): standings 1, injuries 1, top_scorers 1,
@@ -41,6 +46,7 @@ COSTO: Dict[str, int] = {"standings": 1, "injuries": 1, "top_scorers": 1, "top_a
 DA_CHIAMARE = ("mancante", "da_aggiornare", "errore")
 ORE_INJURIES = 20
 GIORNI_TOP = 7
+GIORNI_RIPROVA_INCOERENTE = 30
 
 
 @dataclass(frozen=True)
@@ -78,20 +84,23 @@ def stato_aggregato(nome: str, flag: bool, viva: bool, n_righe: int, ultimo: Any
     esito = tentativo.get("esito")
     if esito in ("errore", "parziale"):
         return "errore"
-    candidati = [x for x in (_ts(ultimo), _ts(tentativo.get("at")) if esito in ("righe", "vuoto") else None) if x]
+    candidati = [x for x in (_ts(ultimo), _ts(tentativo.get("at")) if esito in ("righe", "vuoto", "incoerente")
+                             else None) if x]
     t = max(candidati) if candidati else None
     if t is None:
         return "mancante"
     ft = _ts(ultima_ft)
     nuove = ft is not None and ft > t
     if nome == "standings":
-        serve = nuove
+        serve = nuove or (esito == "incoerente" and t < adesso - timedelta(days=GIORNI_RIPROVA_INCOERENTE))
     elif nome == "injuries":
         serve = viva and t < adesso - timedelta(hours=ORE_INJURIES)
     else:
         serve = nuove and (not viva or t < adesso - timedelta(days=GIORNI_TOP))
     if serve:
         return "da_aggiornare"
+    if esito == "incoerente":
+        return "fonte_incoerente"       # anche con righe vecchie nel DB: non si sono potute aggiornare
     if int(n_righe or 0) == 0:
         return "vuoto_api" if esito == "vuoto" else "mancante"
     return "ok"
@@ -205,8 +214,10 @@ def _mappa(nome: str) -> Callable[..., List[Dict[str, Any]]]:
 
 def esegui_aggregato(sb: Any, client: Any, nome: str, league_id: int, season_year: int,
                      batch: int = 200) -> str:
-    """-> 'righe' | 'vuoto' | 'errore' | 'parziale'. Mai righe doppie: se la delete
-    fallisce non si inserisce nulla."""
+    """-> 'righe' | 'vuoto' | 'errore' | 'parziale' | 'incoerente'. Mai righe doppie: se la
+    delete fallisce non si inserisce nulla. 'incoerente' (02/12/2026): la fonte manda una
+    classifica non salvabile; NON si cancella e NON si inserisce nulla (le righe gia' nel DB
+    restano com'erano)."""
     from per_fixture_backfill import _risposta_o_none
     righe: List[Dict[str, Any]] = []
     mappa = _mappa(nome)
@@ -219,8 +230,15 @@ def esegui_aggregato(sb: Any, client: Any, nome: str, league_id: int, season_yea
         if not lista:
             continue
         dati = {"response": lista}
-        righe.extend(mappa(dati, league_id, season_year, ch.card_type) if ch.card_type
-                     else mappa(dati, league_id, season_year))
+        try:
+            righe.extend(mappa(dati, league_id, season_year, ch.card_type) if ch.card_type
+                         else mappa(dati, league_id, season_year))
+        except ValueError as e:
+            if type(e).__name__ != "ClassificaIncoerente":
+                raise
+            print(f"[AGGREGATI] {nome} lega {league_id} stagione {season_year}: FONTE INCOERENTE, "
+                  f"classifica NON salvata e DB non toccato ({e})")
+            return "incoerente"
     if not righe:
         return "vuoto"
     from db_delete_retry import delete_con_ritentativi
